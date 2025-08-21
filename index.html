@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <title>مسیر مترو در واقعیت افزوده (وبی، بدون نصب اپ)</title>
+  <!-- A-Frame (WebXR) -->
+  <script src="https://cdn.jsdelivr.net/npm/aframe@1.5.0/dist/aframe.min.js"></script>
+  <style>
+    body, html { margin: 0; padding: 0; height: 100%; background: #0b1220; }
+    #ui { position: fixed; inset: 0; pointer-events: none; }
+    .panel { pointer-events: auto; position: absolute; right: 12px; top: 12px; background: rgba(17,24,39,.8); color:#fff; padding:12px 14px; border-radius:16px; font-family: system-ui, tahoma; box-shadow:0 8px 24px rgba(0,0,0,.35); }
+    .panel h1 { margin:0 0 6px; font-size:16px; }
+    .panel small { opacity:.85; }
+    .btn { display:inline-block; margin-top:8px; padding:8px 12px; border-radius:12px; background:#1f2937; color:#fff; border:1px solid #334155; cursor:pointer; }
+    .btn:active { transform: translateY(1px); }
+    .hint { position:absolute; left:50%; transform:translateX(-50%); bottom:14px; color:#fff; background:rgba(17,24,39,.75); padding:8px 12px; border-radius:12px; font-size:14px; }
+    .badge { font-size:12px; padding:2px 8px; background:#10b981; color:#052e23; border-radius:999px; margin-right:6px; }
+    .warning { background:#f59e0b; color:#1f1500; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div class="panel">
+      <h1>نمایش مسیر مترو در AR <span class="badge">وبی</span></h1>
+      <small>۱) روی «ورود به AR» بزنید. ۲) گوشی را به سمت زمین بگیرید تا نقطهٔ جایگذاری ظاهر شود. ۳) روی صفحه بزنید تا مسیر قرار بگیرد. ۴) با «روشن/خاموش» می‌توانید فلشر مسیر را چشمک‌زن کنید.</small><br/>
+      <button id="enterAR" class="btn">ورود به AR</button>
+      <button id="toggleBlink" class="btn" style="margin-inline-start:6px;">روشن/خاموش فلشر</button>
+      <button id="reset" class="btn" style="margin-inline-start:6px;">ریست جایگذاری</button>
+    </div>
+    <div class="hint">اگر دستگاه شما WebXR/AR را پشتیبانی نمی‌کند، با کروم اندروید تست کنید.</div>
+  </div>
+
+  <!-- صحنه A-Frame با WebXR فعال -->
+  <a-scene renderer="colorManagement: true; physicallyCorrectLights: true;" xr-mode-ui="enabled: false" vr-mode-ui="enabled: false" background="color: #000" embedded>
+    <!-- نور ملایم -->
+    <a-entity light="type: ambient; intensity: 0.9"></a-entity>
+    <a-entity light="type: directional; intensity: 0.8" position="1 3 2"></a-entity>
+
+    <!-- رتیکل (نشانگر جایگذاری روی زمین) -->
+    <a-entity id="reticle" visible="false"></a-entity>
+
+    <!-- گروه مسیر مترو که پس از ضربه (tap) در محل رتیکل قرار می‌گیرد -->
+    <a-entity id="metroRoute" visible="false"></a-entity>
+
+    <!-- دوربین -->
+    <a-entity camera look-controls wasd-controls="enabled:false"></a-entity>
+  </a-scene>
+
+  <script>
+  // ————————————————————————————————
+  // تنظیمات مسیر: می‌توانید نقاط مسیر را عوض کنید (متر)
+  // مسیر به صورت چند خط شکسته (x, z) روی زمین (y=0) تعریف می‌شود
+  const ROUTE_POINTS = [
+    {x:0, z:0}, {x:0, z:-3}, {x:2, z:-5}, {x:4, z:-5}, {x:6, z:-7}, {x:8, z:-9}
+  ];
+
+  // هر چند متر یک فلشر/فلِش کوچک قرار دهیم
+  const ARROW_STEP_METERS = 0.75;
+
+  // ضخامت خط مسیر
+  const LINE_THICKNESS = 0.06; // متر
+
+  // ————————————————————————————————
+  const scene = document.querySelector('a-scene');
+  const reticle = document.getElementById('reticle');
+  const route = document.getElementById('metroRoute');
+  const btnEnter = document.getElementById('enterAR');
+  const btnBlink = document.getElementById('toggleBlink');
+  const btnReset = document.getElementById('reset');
+  let xrSession = null;
+  let hitTestSource = null;
+  let viewerSpace = null;
+  let localSpace = null;
+  let placed = false;
+  let blinking = true;
+
+  // ساخت رتیکل (حلقه کوچک)
+  function buildReticle() {
+    const ring = document.createElement('a-entity');
+    ring.setAttribute('geometry', {primitive:'ring', radiusInner:0.08, radiusOuter:0.09, segmentsTheta:64});
+    ring.setAttribute('rotation', '-90 0 0');
+    ring.setAttribute('material', {color:'#ffffff', opacity:0.9});
+
+    const dot = document.createElement('a-entity');
+    dot.setAttribute('geometry', {primitive:'circle', radius:0.01});
+    dot.setAttribute('rotation', '-90 0 0');
+    dot.setAttribute('material', {color:'#ffffff'});
+
+    reticle.appendChild(ring);
+    reticle.appendChild(dot);
+  }
+
+  // ساخت مسیر: لوله باریک + فلش‌های چشمک‌زن
+  function buildRoute() {
+    route.setAttribute('visible', true);
+
+    // ابتدا همهٔ فرزندان قبلی را پاک کنیم
+    while (route.firstChild) route.removeChild(route.firstChild);
+
+    // ایجاد قطعات لوله بین نقاط مسیر
+    for (let i = 0; i < ROUTE_POINTS.length - 1; i++) {
+      const p1 = ROUTE_POINTS[i];
+      const p2 = ROUTE_POINTS[i+1];
+      const seg = document.createElement('a-entity');
+
+      const dx = p2.x - p1.x;
+      const dz = p2.z - p1.z;
+      const len = Math.hypot(dx, dz);
+      const midX = (p1.x + p2.x) / 2;
+      const midZ = (p1.z + p2.z) / 2;
+      const rotY = (Math.atan2(dx, dz) * 180 / Math.PI);
+
+      const cyl = document.createElement('a-cylinder');
+      cyl.setAttribute('height', len);
+      cyl.setAttribute('radius', LINE_THICKNESS);
+      cyl.setAttribute('position', `0 ${LINE_THICKNESS} 0`); // کمی بالاتر از زمین
+      cyl.setAttribute('rotation', '90 0 0'); // در راستای محور محلی Z
+      cyl.setAttribute('material', {
+        color: '#22d3ee',
+        metalness: 0.1,
+        roughness: 0.2,
+        emissive: '#06b6d4',
+        emissiveIntensity: 0.35
+      });
+
+      seg.setAttribute('position', `${midX} 0 ${midZ}`);
+      seg.setAttribute('rotation', `0 ${rotY} 0`);
+      seg.appendChild(cyl);
+      route.appendChild(seg);
+
+      // فلِش‌های راهنما روی این قطعه
+      const nArrows = Math.max(1, Math.floor(len / ARROW_STEP_METERS));
+      for (let j = 1; j <= nArrows; j++) {
+        const t = j / (nArrows + 1);
+        const ax = p1.x + dx * t;
+        const az = p1.z + dz * t;
+        const arrow = makeArrow(rotY);
+        arrow.setAttribute('position', `${ax} ${LINE_THICKNESS*2} ${az}`);
+        route.appendChild(arrow);
+      }
+    }
+
+    // مبدأ/ایستگاه شروع: ستون کوچک با چراغ چشمک‌زن
+    const beacon = document.createElement('a-entity');
+    beacon.setAttribute('position', `${ROUTE_POINTS[0].x} 0 ${ROUTE_POINTS[0].z}`);
+    const pole = document.createElement('a-cylinder');
+    pole.setAttribute('height', 0.6);
+    pole.setAttribute('radius', 0.03);
+    pole.setAttribute('color', '#60a5fa');
+    pole.setAttribute('position', `0 0.3 0`);
+
+    const lamp = document.createElement('a-sphere');
+    lamp.setAttribute('radius', 0.06);
+    lamp.setAttribute('position', `0 0.62 0`);
+    lamp.setAttribute('material', { color:'#ffffff', emissive:'#ffffff', emissiveIntensity:1.0 });
+    lamp.setAttribute('id','beaconLamp');
+
+    beacon.appendChild(pole);
+    beacon.appendChild(lamp);
+    route.appendChild(beacon);
+
+    syncBlinking();
+  }
+
+  function makeArrow(rotYdeg) {
+    const g = document.createElement('a-entity');
+    g.setAttribute('rotation', `0 ${rotYdeg} 0`);
+
+    // پایه مثلثی کوچک (فلش)
+    const tri = document.createElement('a-cone');
+    tri.setAttribute('height', 0.22);
+    tri.setAttribute('radiusBottom', 0.10);
+    tri.setAttribute('radiusTop', 0.001);
+    tri.setAttribute('position', `0 0 0`);
+    tri.setAttribute('rotation', `-90 0 0`);
+    tri.setAttribute('material', {
+      color: '#f43f5e',
+      emissive: '#f43f5e',
+      emissiveIntensity: 0.8
+    });
+
+    // پایه کوچکی زیر فلش برای خوانایی
+    const base = document.createElement('a-cylinder');
+    base.setAttribute('height', 0.02);
+    base.setAttribute('radius', 0.055);
+    base.setAttribute('position', `0 -0.08 0`);
+    base.setAttribute('rotation', `0 0 0`);
+    base.setAttribute('material', { color:'#1f2937' });
+
+    // افکت چشمک‌زن روی خود فلش
+    tri.setAttribute('animation__blink', {
+      property: 'material.emissiveIntensity',
+      dir: 'alternate',
+      to: 0.2,
+      from: 1.0,
+      loop: true,
+      dur: 600,
+      easing: 'easeInOutSine'
+    });
+
+    g.appendChild(base);
+    g.appendChild(tri);
+    return g;
+  }
+
+  function syncBlinking() {
+    const arrows = route.querySelectorAll('[animation__blink]');
+    arrows.forEach(el => el.setAttribute('visible', blinking));
+    const lamp = route.querySelector('#beaconLamp');
+    if (lamp) {
+      if (blinking) {
+        lamp.setAttribute('animation__lamp', {
+          property: 'material.emissiveIntensity',
+          dir: 'alternate',
+          to: 0.0,
+          from: 1.3,
+          loop: true,
+          dur: 450,
+          easing: 'easeInOutSine'
+        });
+      } else {
+        lamp.removeAttribute('animation__lamp');
+        lamp.setAttribute('material', {emissiveIntensity: 0.9});
+      }
+    }
+  }
+
+  btnBlink.addEventListener('click', () => {
+    blinking = !blinking;
+    syncBlinking();
+  });
+
+  btnReset.addEventListener('click', () => {
+    placed = false;
+    route.setAttribute('visible', false);
+    reticle.setAttribute('visible', true);
+  });
+
+  // ورود به AR
+  btnEnter.addEventListener('click', async () => {
+    try {
+      await scene.renderer.xr.setSession(await navigator.xr.requestSession('immersive-ar', {
+        requiredFeatures: ['hit-test', 'local-floor']
+      }));
+    } catch (e) {
+      alert('AR/WebXR در این مرورگر/دستگاه در دسترس نیست. کروم اندروید را امتحان کنید.');
+      console.error(e);
+      return;
+    }
+  });
+
+  // وقتی سِشن XR فعال شد
+  scene.addEventListener('enter-vr', async () => {
+    if (!scene.is('ar-mode')) return; // فقط در AR
+
+    xrSession = scene.renderer.xr.getSession();
+    const refSpace = await xrSession.requestReferenceSpace('local-floor');
+    localSpace = refSpace;
+
+    buildReticle();
+    buildRoute();
+
+    // فضای بیننده برای هیت‌تِست
+    viewerSpace = await xrSession.requestReferenceSpace('viewer');
+    const hitTestSourceReq = await xrSession.requestHitTestSource({ space: viewerSpace });
+    hitTestSource = hitTestSourceReq;
+
+    reticle.setAttribute('visible', true);
+
+    // لمس برای جایگذاری مسیر
+    const onSelect = () => {
+      if (!placed && reticle.getObject3D('mesh')) {
+        // گرفتن ماتریس رتیکل و اعمال به گروه مسیر
+        const mat = new THREE.Matrix4();
+        mat.copy(reticle.object3D.matrixWorld);
+        const pos = new THREE.Vector3().setFromMatrixPosition(mat);
+        const quat = new THREE.Quaternion().setFromRotationMatrix(mat);
+
+        route.object3D.position.copy(pos);
+        route.object3D.quaternion.copy(quat);
+        placed = true;
+        reticle.setAttribute('visible', false);
+      }
+    };
+    xrSession.addEventListener('select', onSelect);
+
+    xrSession.requestAnimationFrame(onXRFrame);
+  });
+
+  scene.addEventListener('exit-vr', () => {
+    xrSession = null;
+    hitTestSource = null;
+    viewerSpace = null;
+    localSpace = null;
+    placed = false;
+    route.setAttribute('visible', false);
+    reticle.setAttribute('visible', false);
+  });
+
+  function onXRFrame(time, frame) {
+    if (!xrSession) return;
+    const refSpace = localSpace;
+    const session = xrSession;
+
+    const renderer = scene.renderer;
+    session.requestAnimationFrame(onXRFrame);
+
+    // به‌روزرسانی رتیکل با هیت‌تست
+    if (hitTestSource && frame) {
+      const hitResults = frame.getHitTestResults(hitTestSource);
+      if (hitResults.length > 0) {
+        const hit = hitResults[0];
+        const pose = hit.getPose(refSpace);
+        reticle.object3D.position.set(pose.transform.position.x, pose.transform.position.y, pose.transform.position.z);
+        const q = pose.transform.orientation;
+        reticle.object3D.quaternion.set(q.x, q.y, q.z, q.w);
+        reticle.setAttribute('visible', !placed);
+      } else {
+        reticle.setAttribute('visible', false);
+      }
+    }
+  }
+  </script>
+</body>
+</html>
